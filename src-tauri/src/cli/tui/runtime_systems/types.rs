@@ -622,6 +622,7 @@ pub(crate) enum ManagedAuthMsg {
         result: Result<crate::services::ManagedAuthStatus, String>,
         /// True when the running Codex daemon accepted the live token push.
         daemon_pushed: bool,
+        history_report: Option<crate::services::codex_history_remap::HistoryRemapReport>,
     },
     DefaultSet {
         #[allow(dead_code)]

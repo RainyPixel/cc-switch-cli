@@ -2,7 +2,7 @@ use clap::Subcommand;
 use serde::Serialize;
 use std::time::{Duration, Instant};
 
-use crate::cli::ui::{create_table, info, success, to_json};
+use crate::cli::ui::{create_table, info, success, to_json, warning};
 use crate::error::AppError;
 use crate::services::{AuthService, ManagedAuthAccount, ManagedAuthDeviceCodeResponse};
 
@@ -73,13 +73,18 @@ pub fn execute(cmd: AuthCommand) -> Result<(), AppError> {
         AuthCommand::Default { account_id } => set_default(&runtime, &account_id),
         AuthCommand::Use { account_id } => {
             let account_id = normalize_account_id(&account_id)?;
-            runtime
+            let history_remap = runtime
                 .block_on(crate::services::codex_account::use_account(account_id))
                 .map_err(AppError::Message)?;
             // Best-effort live push into the running daemon; never fails the command.
             report_push_outcome(runtime.block_on(
                 crate::services::codex_daemon_bridge::push_account(account_id),
             ));
+            if let Some(remap) = history_remap {
+                let report = runtime.block_on(remap.run());
+                let render = if report.incomplete { warning } else { info };
+                println!("{}", render(&report.message));
+            }
             Ok(())
         }
         AuthCommand::Push { account_id } => push_account(&runtime, account_id.as_deref()),

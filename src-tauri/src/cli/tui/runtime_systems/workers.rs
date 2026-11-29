@@ -722,6 +722,7 @@ fn managed_auth_worker_loop(rx: mpsc::Receiver<ManagedAuthReq>, tx: mpsc::Sender
                     ManagedAuthReq::Use { .. } => ManagedAuthMsg::Used {
                         result: Err(err.clone()),
                         daemon_pushed: false,
+                        history_report: None,
                     },
                     ManagedAuthReq::SetDefault {
                         auth_provider,
@@ -780,23 +781,28 @@ fn managed_auth_worker_loop(rx: mpsc::Receiver<ManagedAuthReq>, tx: mpsc::Sender
                 auth_provider,
                 account_id,
             } => {
-                let (result, daemon_pushed) = match rt.block_on(async {
-                    crate::services::codex_account::use_account(&account_id).await?;
+                let (result, daemon_pushed, history_report) = rt.block_on(async {
+                    let history_remap =
+                        match crate::services::codex_account::use_account(&account_id).await {
+                            Ok(report) => report,
+                            Err(err) => return (Err(err), false, None),
+                        };
                     // Best-effort live push; failure falls back to the restart hint.
                     let daemon_pushed = matches!(
                         crate::services::codex_daemon_bridge::push_account(&account_id).await,
                         Ok(crate::services::codex_daemon_bridge::PushOutcome::Pushed)
                     );
-                    crate::services::AuthService::get_status(&auth_provider)
-                        .await
-                        .map(|status| (status, daemon_pushed))
-                }) {
-                    Ok((status, daemon_pushed)) => (Ok(status), daemon_pushed),
-                    Err(err) => (Err(err), false),
-                };
+                    let history_report = match history_remap {
+                        Some(remap) => Some(remap.run().await),
+                        None => None,
+                    };
+                    let status = crate::services::AuthService::get_status(&auth_provider).await;
+                    (status, daemon_pushed, history_report)
+                });
                 let _ = tx.send(ManagedAuthMsg::Used {
                     result,
                     daemon_pushed,
+                    history_report,
                 });
             }
             ManagedAuthReq::SetDefault {

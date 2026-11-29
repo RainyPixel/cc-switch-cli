@@ -1,4 +1,5 @@
 //! Explicit activation of a managed account for the next standalone Codex process.
+use super::codex_history_remap::HistoryRemap;
 use crate::services::{CodexOAuthService, ProviderService};
 use crate::{app_config::AppType, database::Database};
 use serde_json::Value;
@@ -124,8 +125,8 @@ pub(crate) async fn capture_native_auth_locked(auth: &Value) -> Result<(), Strin
         .map_err(|e| e.to_string())
 }
 
-/// Only auth and the current official provider snapshot change. config.toml is never rewritten.
-pub async fn use_account(account_id: &str) -> Result<(), String> {
+/// Activate the account and return the optional local history remap.
+pub async fn use_account(account_id: &str) -> Result<Option<HistoryRemap>, String> {
     let _guard = super::state_coordination::acquire_restore_mutation_guard().await?;
     // The legacy path helper falls back to ~/.codex when CODEX_HOME is absent on disk.
     // Create an explicit home first so activation never writes to that fallback.
@@ -141,13 +142,13 @@ pub async fn use_account(account_id: &str) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.to_string()),
     };
-    let mut parsed: toml::Value = config
+    let mut effective_config: toml::Value = config
         .parse()
         .map_err(|_| "Invalid Codex config.toml".to_string())?;
     // Codex resolves the selected profile before root settings. Normalize only our
     // exact official history bucket in this validation copy, never the live file.
-    if let Some(profile) = parsed.get("profile").and_then(|v| v.as_str()) {
-        let overrides = parsed
+    if let Some(profile) = effective_config.get("profile").and_then(|v| v.as_str()) {
+        let overrides = effective_config
             .get("profiles")
             .and_then(|v| v.get(profile))
             .cloned()
@@ -159,14 +160,14 @@ pub async fn use_account(account_id: &str) -> Result<(), String> {
         // profile field. Credential storage and forced-login constraints are
         // root settings; unknown profile keys must not override them.
         if let Some(model_provider) = overrides.get("model_provider") {
-            parsed
+            effective_config
                 .as_table_mut()
                 .ok_or_else(|| "Invalid Codex config table".to_string())?
                 .insert("model_provider".into(), model_provider.clone());
         }
     }
     let normalized = crate::codex_config::strip_codex_unified_session_bucket(
-        &toml::to_string(&parsed).map_err(|e| e.to_string())?,
+        &toml::to_string(&effective_config).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     let parsed: toml::Value = normalized
@@ -292,7 +293,7 @@ pub async fn use_account(account_id: &str) -> Result<(), String> {
     let result = async {
         if let Some(provider) = provider {
             let mut settings = provider.settings_config.clone();
-            settings["auth"] = auth;
+            settings["auth"] = auth.clone();
             db.update_provider_settings_config("codex", &provider.id, &settings)
                 .map_err(|e| e.to_string())?;
         }
@@ -320,7 +321,8 @@ pub async fn use_account(account_id: &str) -> Result<(), String> {
         }
         return Err(error);
     }
-    Ok(())
+    let codex_home = auth_path.parent().expect("auth.json has a parent");
+    Ok(HistoryRemap::prepare(codex_home, &effective_config, &auth))
 }
 
 #[cfg(test)]

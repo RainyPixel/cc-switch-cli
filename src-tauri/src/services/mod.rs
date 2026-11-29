@@ -3,6 +3,7 @@ pub mod balance;
 pub mod codex_account;
 pub mod codex_daemon_bridge;
 pub mod codex_history;
+pub(crate) mod codex_history_remap;
 pub mod codex_oauth;
 pub mod codex_oauth_models;
 pub mod coding_plan;

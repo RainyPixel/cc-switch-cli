@@ -48,6 +48,26 @@ without restarting the app-server daemon. Sources: `openai/codex` tag
   file-based publication (`auth use` already does this); `auth push` is the
   manual recovery tool and warns on mismatch.
 
+## Remap local history when switching accounts
+
+To opt in once, set `CC_SWITCH_CODEX_REMAP_HISTORY=1` in the environment used
+to launch CC Switch. On each `cc-switch auth use ACCOUNT_ID` or TUI account
+activation, CC Switch publishes the selected credentials, attempts the live
+daemon push, then remaps local sessions to that ChatGPT account.
+This works with the local history format used by Codex 0.172.0.
+
+The remap applies to account-bound sessions in the same `CODEX_HOME`,
+including archived sessions. It preserves session UUIDs, recorded history,
+and decoded byte offsets. Changed compressed rollouts are materialized as
+JSONL using the same convention as Codex. This can increase disk usage
+until a subsequent Codex compression pass.
+
+CC Switch reports the remap result and skips open or unindexed sessions.
+Close open sessions or let Codex finish indexing, then run `auth use` for
+the same account again. If an identity outgrows the existing header, that
+session is skipped to preserve its indexed byte offsets. A partial remap
+leaves the selected account active.
+
 ## Decisions
 
 - Push only together with auth.json sync (`auth use`) or explicitly

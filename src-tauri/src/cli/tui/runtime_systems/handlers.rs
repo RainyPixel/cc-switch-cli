@@ -1226,9 +1226,10 @@ pub(crate) fn handle_managed_auth_msg(app: &mut App, msg: ManagedAuthMsg) {
         ManagedAuthMsg::Used {
             result,
             daemon_pushed,
+            history_report,
         } => {
             app.managed_auth_loading = false;
-            match result {
+            let (mut message, mut kind) = match result {
                 Ok(status) => {
                     app.managed_auth_status = Some(status);
                     let mut message = crate::t!(
@@ -1240,10 +1241,18 @@ pub(crate) fn handle_managed_auth_msg(app: &mut App, msg: ManagedAuthMsg) {
                         message.push('\n');
                         message.push_str(texts::tui_toast_managed_auth_daemon_switched_live());
                     }
-                    app.push_toast(message, ToastKind::Success);
+                    (message, ToastKind::Success)
                 }
-                Err(err) => app.push_toast(err, ToastKind::Error),
+                Err(err) => (err, ToastKind::Error),
+            };
+            if let Some(report) = history_report {
+                message.push('\n');
+                message.push_str(&report.message);
+                if report.incomplete && kind == ToastKind::Success {
+                    kind = ToastKind::Warning;
+                }
             }
+            app.push_toast(message, kind);
         }
         ManagedAuthMsg::DefaultSet {
             auth_provider: _,
@@ -2526,6 +2535,40 @@ mod tests {
             error: None,
             queried_at: Some(chrono::Utc::now().timestamp_millis()),
         }
+    }
+
+    #[test]
+    fn managed_auth_activation_shows_partial_history_remap_and_live_switch() {
+        let mut app = App::new(Some(AppType::Codex));
+        app.managed_auth_loading = true;
+        let report = "Codex history: 2 remapped, 1 open session skipped.";
+
+        handle_managed_auth_msg(
+            &mut app,
+            ManagedAuthMsg::Used {
+                result: Ok(crate::services::ManagedAuthStatus {
+                    provider: "codex_oauth".to_string(),
+                    authenticated: true,
+                    default_account_id: Some("b".to_string()),
+                    migration_error: None,
+                    active_codex_account_id: Some("b".to_string()),
+                    accounts: Vec::new(),
+                }),
+                daemon_pushed: true,
+                history_report: Some(crate::services::codex_history_remap::HistoryRemapReport {
+                    message: report.to_owned(),
+                    incomplete: true,
+                }),
+            },
+        );
+
+        let toast = app.toast.expect("account activation feedback");
+        assert_eq!(toast.kind, ToastKind::Warning);
+        assert!(toast.message.contains(report));
+        assert!(toast
+            .message
+            .contains(texts::tui_toast_managed_auth_daemon_switched_live()));
+        assert!(!app.managed_auth_loading);
     }
 
     #[test]

@@ -47,6 +47,22 @@ fn lock_codex_official_history_op() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+pub(crate) fn lock_codex_history_files(codex_dir: &Path) -> Result<Option<fs::File>, AppError> {
+    if !codex_dir.is_dir() {
+        return Ok(None);
+    }
+    let path = codex_dir.join(".cc-switch-history.lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| AppError::io(&path, error))?;
+    lock.lock().map_err(|error| AppError::io(&path, error))?;
+    Ok(Some(lock))
+}
+
 /// Codex 内建默认 provider id：config.toml 没有 `model_provider` 键时会话归入此桶。
 const OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID: &str = "openai";
 const LEGACY_CC_SWITCH_CODEX_MODEL_PROVIDER_ID: &str = "ccswitch";
@@ -147,6 +163,7 @@ pub fn maybe_migrate_codex_third_party_history_provider_bucket(
 
     let backup_root = migration_backup_root(MIGRATION_NAME);
     let codex_dir = get_codex_config_dir();
+    let _file_guard = lock_codex_history_files(&codex_dir)?;
     let migrated_jsonl_files =
         migrate_codex_jsonl_files(&codex_dir, &source_provider_ids, &backup_root)?;
     let migrated_state_rows =
@@ -234,6 +251,7 @@ pub fn maybe_migrate_codex_official_history_to_unified_bucket(
     let source_provider_ids: BTreeSet<String> =
         std::iter::once(OFFICIAL_OPENAI_CODEX_MODEL_PROVIDER_ID.to_string()).collect();
     let backup_root = migration_backup_root(OFFICIAL_UNIFY_MIGRATION_NAME);
+    let _file_guard = lock_codex_history_files(&codex_dir)?;
     let migrated_jsonl_files =
         migrate_codex_jsonl_files(&codex_dir, &source_provider_ids, &backup_root)?;
     let migrated_state_rows =
@@ -352,8 +370,10 @@ pub fn restore_codex_official_history_from_backups(
         });
     }
     let config_text = read_codex_config_text().unwrap_or_default();
+    let codex_dir = get_codex_config_dir();
+    let _file_guard = lock_codex_history_files(&codex_dir)?;
     restore_codex_official_history_inner(
-        &get_codex_config_dir(),
+        &codex_dir,
         &official_history_unify_backup_parent(),
         &migration_backup_root(OFFICIAL_UNIFY_RESTORE_BACKUP_NAME),
         &config_text,

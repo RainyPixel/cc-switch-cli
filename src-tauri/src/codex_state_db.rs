@@ -25,6 +25,14 @@ pub(crate) fn codex_state_db_paths(config_dir: &Path, config_text: &str) -> Vec<
     paths
 }
 
+pub(crate) fn effective_codex_sqlite_home(config_dir: &Path, configured: Option<&str>) -> PathBuf {
+    configured
+        .filter(|value| !value.is_empty())
+        .map(|value| config_dir.join(resolve_user_path(value)))
+        .or_else(sqlite_home_from_env)
+        .unwrap_or_else(|| config_dir.to_owned())
+}
+
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.contains(&path) {
         paths.push(path);
@@ -55,12 +63,12 @@ fn resolve_user_path(raw: &str) -> PathBuf {
     }
     if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = crate::config::home_dir() {
-            return home.join(rest);
+            return home.join(rest.trim_start_matches('/'));
         }
     }
     if let Some(rest) = raw.strip_prefix("~\\") {
         if let Some(home) = crate::config::home_dir() {
-            return home.join(rest);
+            return home.join(rest.trim_start_matches('\\'));
         }
     }
     PathBuf::from(raw)

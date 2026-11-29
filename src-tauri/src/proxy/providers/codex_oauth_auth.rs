@@ -125,6 +125,10 @@ struct OrgClaim {
 struct OpenAiAuthClaim {
     #[serde(default)]
     chatgpt_account_id: Option<String>,
+    #[serde(default)]
+    chatgpt_user_id: Option<String>,
+    #[serde(default)]
+    user_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1109,6 +1113,13 @@ fn parse_jwt_claims(token: &str) -> Option<IdTokenClaims> {
     }
     let decoded = URL_SAFE_NO_PAD.decode(parts[1]).ok()?;
     serde_json::from_slice(&decoded).ok()
+}
+
+pub(crate) fn chatgpt_user_id_from_id_token(token: &str) -> Option<String> {
+    let auth = parse_jwt_claims(token)?.openai_auth?;
+    auth.chatgpt_user_id
+        .or(auth.user_id)
+        .filter(|id| !id.is_empty())
 }
 
 fn extract_identity_from_tokens(tokens: &OAuthTokenResponse) -> (Option<String>, Option<String>) {

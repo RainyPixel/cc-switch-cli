@@ -98,13 +98,16 @@ struct RootMeta {
 enum PendingReason {
     MissingParent(String),
     Stable(String),
-    Retryable(String),
+    Retryable {
+        parent: String,
+        cutoff: DateTime<Utc>,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PendingEntry {
-    modified: i64,
-    size: u64,
+    stamp: ParentFileStamp,
     reason: PendingReason,
 }
 
@@ -663,10 +666,7 @@ fn read_root_meta(
     Ok(None)
 }
 
-fn parse_codex_file(
-    file_path: &Path,
-    _root_thread_id: Option<String>,
-) -> Result<ParsedCodexFile, AppError> {
+fn parse_codex_file(file_path: &Path) -> Result<ParsedCodexFile, AppError> {
     let file =
         fs::File::open(file_path).map_err(|e| AppError::Config(format!("无法打开文件: {e}")))?;
     let reader = BufReader::new(file);
@@ -744,7 +744,9 @@ fn parse_codex_file(
                     ..delta
                 };
                 if !delta.is_zero() {
+                    // Only non-billable files advance the cursor and need a full line count.
                     has_billable_tokens = true;
+                    break;
                 }
             }
             _ => {}
@@ -1335,15 +1337,10 @@ fn resolve_parent_signatures(
 
 fn mark_deferred(
     file_path: &Path,
-    modified: i64,
-    size: u64,
+    stamp: ParentFileStamp,
     reason: PendingReason,
 ) -> CodexFileSyncResult {
-    let entry = PendingEntry {
-        modified,
-        size,
-        reason,
-    };
+    let entry = PendingEntry { stamp, reason };
     let should_warn = replay_caches()
         .lock()
         .ok()
@@ -1357,7 +1354,9 @@ fn mark_deferred(
     if should_warn {
         let reason = match &entry.reason {
             PendingReason::MissingParent(parent) => format!("找不到父 rollout {parent}"),
-            PendingReason::Stable(reason) | PendingReason::Retryable(reason) => reason.clone(),
+            PendingReason::Stable(reason) | PendingReason::Retryable { reason, .. } => {
+                reason.clone()
+            }
         };
         log::warn!("[CODEX-SYNC] deferred {}: {reason}", file_path.display());
     }
@@ -1543,46 +1542,50 @@ fn sync_single_codex_file(
     // mtime instead of the directory-walk snapshot so an append between walk
     // and processing cannot be skipped.
     let file_modified = metadata_modified_nanos(&metadata);
-    let file_size = metadata.len();
-    let (last_modified, last_offset) = get_codex_sync_state(db, file_path)?;
-    let hint = resume_hints.get(&file_path_str).cloned();
-
-    if file_modified <= last_modified
-        && !unchanged_jsonl_identity_is_suspicious(
-            &metadata,
-            hint.as_ref(),
-            last_modified,
-            last_offset,
-        )
-    {
-        return Ok(CodexFileSyncResult::default());
+    let stamp = ParentFileStamp::from_metadata(&metadata);
+    let hint = resume_hints.get(&file_path_str);
+    let is_current = |(modified, offset)| {
+        file_modified <= modified
+            && !unchanged_jsonl_identity_is_suspicious(&metadata, hint, modified, offset)
+    };
+    // Check before the archived cursor lookup (a suffix scan on a miss).
+    // Never hold the cache lock while resolving parents: the resolver uses it too.
+    let pending = replay_caches().lock().ok().and_then(|caches| {
+        caches
+            .pending
+            .get(file_path)
+            .filter(|entry| entry.stamp == stamp)
+            .cloned()
+    });
+    if let Some(entry) = pending {
+        // Another process may have completed the import since we deferred it.
+        // Check the indexed exact path before touching any parent files.
+        if is_current(get_sync_state(db, &file_path_str)?) {
+            if let Ok(mut caches) = replay_caches().lock() {
+                caches.pending.remove(file_path);
+            }
+            return Ok(CodexFileSyncResult::default());
+        }
+        let blocked = match entry.reason {
+            PendingReason::Stable(_) => true,
+            PendingReason::MissingParent(parent) => !rollout_index.contains_key(&parent),
+            // The child is known billable. Recheck all current parent candidates,
+            // including new or replaced files, without reading the child again.
+            PendingReason::Retryable { parent, cutoff, .. } => {
+                resolve_parent_signatures(&parent, cutoff, rollout_index).is_err()
+            }
+        };
+        if blocked {
+            return Ok(CodexFileSyncResult {
+                deferred: true,
+                ..Default::default()
+            });
+        }
     }
 
-    if let Ok(mut caches) = replay_caches().lock() {
-        if let Some(pending) = caches.pending.get(file_path).cloned() {
-            if pending.modified == file_modified && pending.size == file_size {
-                match &pending.reason {
-                    PendingReason::MissingParent(parent) if !rollout_index.contains_key(parent) => {
-                        return Ok(CodexFileSyncResult {
-                            deferred: true,
-                            ..CodexFileSyncResult::default()
-                        });
-                    }
-                    PendingReason::Stable(_) => {
-                        return Ok(CodexFileSyncResult {
-                            deferred: true,
-                            ..CodexFileSyncResult::default()
-                        });
-                    }
-                    PendingReason::Retryable(_) => {
-                        caches.pending.remove(file_path);
-                    }
-                    _ => {
-                        caches.pending.remove(file_path);
-                    }
-                }
-            }
-        }
+    let (last_modified, last_offset) = get_codex_sync_state(db, file_path)?;
+    if is_current((last_modified, last_offset)) {
+        return Ok(CodexFileSyncResult::default());
     }
 
     let root_thread_id = match thread_id_from_filename(file_path) {
@@ -1591,9 +1594,7 @@ fn sync_single_codex_file(
             return defer_billable_file_or_advance(
                 db,
                 file_path,
-                file_modified,
-                file_size,
-                None,
+                stamp,
                 PendingReason::Stable("文件名缺少有效的尾部 UUID".to_string()),
             );
         }
@@ -1604,9 +1605,7 @@ fn sync_single_codex_file(
             return defer_billable_file_or_advance(
                 db,
                 file_path,
-                file_modified,
-                file_size,
-                Some(root_thread_id),
+                stamp,
                 PendingReason::Stable("含计费 token 但尚无 session_meta".to_string()),
             );
         }
@@ -1618,9 +1617,7 @@ fn sync_single_codex_file(
             return defer_billable_file_or_advance(
                 db,
                 file_path,
-                file_modified,
-                file_size,
-                Some(root_thread_id),
+                stamp,
                 PendingReason::Stable(reason),
             );
         }
@@ -1629,9 +1626,7 @@ fn sync_single_codex_file(
                 return defer_billable_file_or_advance(
                     db,
                     file_path,
-                    file_modified,
-                    file_size,
-                    Some(root_thread_id),
+                    stamp,
                     PendingReason::Stable(
                         "parented rollout 的 root meta 缺少有效 timestamp".to_string(),
                     ),
@@ -1641,18 +1636,15 @@ fn sync_single_codex_file(
                 Ok(signatures) => (signatures, ReplayPhase::Matching { parent_offset: 0 }),
                 Err(reason) => {
                     let pending_reason = if rollout_index.contains_key(&parent_id) {
-                        PendingReason::Retryable(reason)
+                        PendingReason::Retryable {
+                            parent: parent_id,
+                            cutoff,
+                            reason,
+                        }
                     } else {
                         PendingReason::MissingParent(parent_id)
                     };
-                    return defer_billable_file_or_advance(
-                        db,
-                        file_path,
-                        file_modified,
-                        file_size,
-                        Some(root_thread_id),
-                        pending_reason,
-                    );
+                    return defer_billable_file_or_advance(db, file_path, stamp, pending_reason);
                 }
             }
         }
@@ -1673,7 +1665,7 @@ fn sync_single_codex_file(
         file_modified,
         last_modified,
         last_offset,
-        hint,
+        hint.cloned(),
         resume.is_some(),
         || FileParseState {
             current_model: "unknown".to_string(),
@@ -1879,19 +1871,17 @@ fn consume_replay_signature(
 fn defer_billable_file_or_advance(
     db: &Database,
     file_path: &Path,
-    file_modified: i64,
-    file_size: u64,
-    root_thread_id: Option<String>,
+    stamp: ParentFileStamp,
     reason: PendingReason,
 ) -> Result<CodexFileSyncResult, AppError> {
-    let parsed = parse_codex_file(file_path, root_thread_id)?;
+    let parsed = parse_codex_file(file_path)?;
     if parsed.has_billable_tokens {
-        return Ok(mark_deferred(file_path, file_modified, file_size, reason));
+        return Ok(mark_deferred(file_path, stamp, reason));
     }
     update_sync_state(
         db,
         &file_path.to_string_lossy(),
-        file_modified,
+        stamp.modified_nanos,
         parsed.line_offset,
     )?;
     Ok(CodexFileSyncResult::default())
@@ -2632,6 +2622,84 @@ mod tests {
             (result.imported, result.skipped, result.deferred),
             (1, 0, false)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_child_retries_when_parent_reaches_cutoff() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let temp = tempdir().unwrap();
+        let parent = rollout_path(temp.path(), PARENT_ID);
+        let child = rollout_path(temp.path(), CHILD_A_ID);
+        write_jsonl(&parent, &[session_meta(PARENT_ID)]);
+        write_jsonl(
+            &child,
+            &[
+                session_meta_at(CHILD_A_ID, None, Some(PARENT_ID), "2026-07-10T03:00:05Z"),
+                token_count_at(900, 400, 90, "2026-07-10T03:00:06Z"),
+                turn_context_at("2026-07-10T03:00:07Z"),
+            ],
+        );
+        assert_eq!(parse_codex_file(&child)?.line_offset, 2);
+        let sync = || sync_test_file(&db, &child, &[&parent, &child]);
+        assert!(sync()?.deferred);
+        assert!(sync()?.deferred);
+        assert_eq!(get_sync_state(&db, &child.to_string_lossy())?, (0, 0));
+        write_jsonl(
+            &parent,
+            &[
+                session_meta(PARENT_ID),
+                turn_context_at("2026-07-10T03:00:10Z"),
+            ],
+        );
+        assert_eq!(sync()?.imported, 1);
+        assert_eq!(sync()?.imported, 0);
+        assert_eq!(get_sync_state(&db, &child.to_string_lossy())?.1, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn external_import_supersedes_pending_child() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let temp = tempdir().unwrap();
+        let parent = rollout_path(temp.path(), PARENT_ID);
+        let child = rollout_path(temp.path(), CHILD_A_ID);
+        write_jsonl(&parent, &[session_meta(PARENT_ID)]);
+        write_jsonl(
+            &child,
+            &[
+                session_meta_at(CHILD_A_ID, None, Some(PARENT_ID), "2026-07-10T03:00:05Z"),
+                token_count(900, 400, 90),
+            ],
+        );
+        assert!(sync_test_file(&db, &child, &[&parent, &child])?.deferred);
+        let modified = metadata_modified_nanos(&fs::metadata(&child).unwrap());
+        update_sync_state(&db, &child.to_string_lossy(), modified, 2)?;
+        assert!(!sync_test_file(&db, &child, &[&child])?.deferred);
+        assert!(!replay_caches().lock().unwrap().pending.contains_key(&child));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_child_rechecks_changed_metadata() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        let temp = tempdir().unwrap();
+        let parent = rollout_path(temp.path(), PARENT_ID);
+        let child = rollout_path(temp.path(), CHILD_A_ID);
+        write_jsonl(&parent, &[session_meta(PARENT_ID)]);
+        write_jsonl(
+            &child,
+            &[
+                session_meta_at(CHILD_A_ID, None, Some(PARENT_ID), "2026-07-10T03:00:05Z"),
+                token_count(900, 400, 90),
+            ],
+        );
+        assert!(sync_test_file(&db, &child, &[&parent, &child])?.deferred);
+        write_jsonl(
+            &child,
+            &[session_meta(CHILD_A_ID), token_count(900, 400, 90)],
+        );
+        assert_eq!(sync_test_file(&db, &child, &[&parent, &child])?.imported, 1);
         Ok(())
     }
 

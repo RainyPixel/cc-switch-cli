@@ -1546,32 +1546,44 @@ impl Database {
                     OR cache_read_tokens > 0 OR cache_creation_tokens > 0)
                AND (pricing_model IS NULL OR TRIM(pricing_model) = '')";
 
-        let mut logs = {
-            match only_model_id {
-                Some(model) => {
-                    let sql = format!("{BASE_SQL} AND (model = ?1 OR request_model = ?1)");
-                    let mut stmt = conn.prepare(&sql)?;
-                    let rows = stmt.query_map([model], row_to_request_log_detail)?;
-                    rows.collect::<Result<Vec<_>, _>>()?
+        let mut logs = Vec::new();
+        {
+            // Keep the long scan outside the write transaction. A concurrent
+            // WAL commit would otherwise prevent upgrading the read snapshot.
+            let mut pricing_cache = HashMap::new();
+            let sql = match only_model_id {
+                Some(_) => format!("{BASE_SQL} AND (model = ?1 OR request_model = ?1)"),
+                None => BASE_SQL.to_owned(),
+            };
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(only_model_id))?;
+            while let Some(row) = rows.next()? {
+                // Avoid allocating full request records for unpriced models.
+                let model: String = row.get(4)?;
+                if Self::get_model_pricing_cached(conn, &mut pricing_cache, &model)?.is_none() {
+                    let Some(request_model) = row.get::<_, Option<String>>(5)? else {
+                        continue;
+                    };
+                    if Self::get_model_pricing_cached(conn, &mut pricing_cache, &request_model)?
+                        .is_none()
+                    {
+                        continue;
+                    }
                 }
-                None => {
-                    let mut stmt = conn.prepare(BASE_SQL)?;
-                    let rows = stmt.query_map([], row_to_request_log_detail)?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                }
+                logs.push(row_to_request_log_detail(row)?);
             }
-        };
+        }
 
         if logs.is_empty() {
             return Ok(0);
         }
 
+        // Recheck prices in the write transaction with a fresh cache.
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| AppError::Database(format!("启动用量成本回填事务失败: {e}")))?;
-
-        let mut updated = 0u64;
         let mut pricing_cache = HashMap::new();
+        let mut updated = 0u64;
         for log in &mut logs {
             if Self::maybe_backfill_log_costs(&tx, log, &mut pricing_cache)? {
                 updated += 1;
@@ -1591,7 +1603,7 @@ impl Database {
     fn maybe_backfill_log_costs(
         conn: &Connection,
         log: &mut RequestLogDetail,
-        pricing_cache: &mut HashMap<String, PricingInfo>,
+        pricing_cache: &mut HashMap<String, Option<PricingInfo>>,
     ) -> Result<bool, AppError> {
         let existing_cost = rust_decimal::Decimal::from_str(&log.total_cost_usd)
             .unwrap_or(rust_decimal::Decimal::ZERO);
@@ -1689,15 +1701,16 @@ impl Database {
 
     fn get_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<String, Option<PricingInfo>>,
         model: &str,
     ) -> Result<Option<PricingInfo>, AppError> {
         if let Some(info) = cache.get(model) {
-            return Ok(Some(info.clone()));
+            return Ok(info.clone());
         }
 
         let row = find_model_pricing_row(conn, model)?;
         let Some((input, output, cache_read, cache_creation)) = row else {
+            cache.insert(model.to_string(), None);
             return Ok(None);
         };
 
@@ -1712,13 +1725,13 @@ impl Database {
                 .map_err(|e| AppError::Database(format!("解析缓存写入价格失败: {e}")))?,
         };
 
-        cache.insert(model.to_string(), pricing.clone());
+        cache.insert(model.to_string(), Some(pricing.clone()));
         Ok(Some(pricing))
     }
 
     fn get_log_model_pricing_cached(
         conn: &Connection,
-        cache: &mut HashMap<String, PricingInfo>,
+        cache: &mut HashMap<String, Option<PricingInfo>>,
         log: &RequestLogDetail,
     ) -> Result<Option<(String, PricingInfo)>, AppError> {
         if let Some(pricing) = Self::get_model_pricing_cached(conn, cache, &log.model)? {
@@ -2195,6 +2208,40 @@ mod tests {
         };
         assert!(has_matching_proxy_usage_log(&conn, &key)?);
 
+        Ok(())
+    }
+
+    #[test]
+    fn backfill_retries_unpriced_rows_after_price_is_added() -> Result<(), AppError> {
+        let db = Database::memory()?;
+        {
+            let conn = lock_conn!(db.conn);
+            for id in ["first", "second"] {
+                insert_usage_log(
+                    &conn,
+                    id,
+                    "claude",
+                    "_session",
+                    "missing-price",
+                    "session_log",
+                    1000,
+                    10,
+                    1,
+                    0,
+                    0,
+                    200,
+                    "0",
+                )?;
+            }
+        }
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
+        {
+            let conn = lock_conn!(db.conn);
+            conn.execute("INSERT INTO model_pricing (model_id, display_name, input_cost_per_million, output_cost_per_million, cache_read_cost_per_million, cache_creation_cost_per_million)
+                VALUES ('missing-price', 'Test', '1', '1', '0', '0')", [])?;
+        }
+        assert_eq!(db.backfill_missing_usage_costs()?, 2);
+        assert_eq!(db.backfill_missing_usage_costs()?, 0);
         Ok(())
     }
 
